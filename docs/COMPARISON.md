@@ -29,7 +29,7 @@ difference that matters when you use it.
 |---|---|---|
 | CPU backend | Cairo, sequential | tiny-skia, batches of frames rasterized in parallel (rayon) |
 | GPU backend | OpenGL renderer, a separate code path with its own feature gaps | wgpu (Vulkan / DX12 / Metal): lyon tessellation, 4× MSAA, pipelined readback. Same display list as the CPU path, so identical features |
-| Choosing a backend | `--renderer cairo\|opengl` | `--renderer auto\|cpu\|gpu\|skia\|vello`. `auto` rejects software adapters, then at ≥1080p times both backends on the scene's first frames and keeps the faster. The CPU backend itself times tiny-skia against vello_cpu per path-complexity bucket |
+| Choosing a backend | `--renderer cairo\|opengl` | `--renderer auto\|cpu\|gpu\|skia\|vello`. `auto` at ≥1080p times the CPU on the scene's first frames and opens the GPU (hardware adapters only) only if the CPU is slower than the GPU has been on this machine; then it times both and keeps the faster. The CPU backend itself times tiny-skia against vello_cpu per path-complexity bucket |
 | Fill rule | Cairo winding | Even-odd for shapes; non-zero for glyphs and SVG paths (variable-font contours overlap) |
 | Anti-aliasing | Cairo analytic AA | CPU: analytic AA. GPU: 4× MSAA. Mean difference between the two is under 2/255 per channel (tested) |
 | Translucent strokes | Single pass | Single pass on CPU. On GPU, overlapping stroke joins can double-blend |
@@ -69,7 +69,7 @@ difference that matters when you use it.
 
 | | Python Manim | manim-rust |
 |---|---|---|
-| Encoder | PyAV + libx264, CRF 23 | ffmpeg subprocess. `auto` uses NVENC / QSV / AMF at ≥1080p30, else libx264 CRF 18 |
+| Encoder | PyAV + libx264, CRF 23 | ffmpeg subprocess. `auto` uses NVENC / QSV / AMF at ≥1080p30 (≥720p30 with NVIDIA's encoder library), else libx264 CRF 18 |
 | Color conversion | swscale in-process, single-threaded, untagged | RGBA→YUV 4:2:0 in Rust across all cores. BT.601 for SD and BT.709 for HD, tagged in the file |
 | Partial movie files | One file per `play`, concatenated at the end | Single pass, streamed straight to the encoder |
 | Caching | Hash-based partial-movie cache | None. Rendering is fast enough that it hasn't been needed |

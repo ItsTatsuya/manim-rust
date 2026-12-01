@@ -13,7 +13,7 @@ publish = false
 
 [features]
 default = ["gpu", "vello", "text", "svg", "math", "script"]
-# wgpu-based renderer (Vulkan / DX12 / Metal). Auto-selected when a hardware GPU is found.
+# wgpu-based renderer (Vulkan / DX12 / Metal). `auto` uses it when it measures faster than the CPU.
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:lyon"]
 # Second CPU rasterizer (vello_cpu). `--renderer cpu` times it against tiny-skia per
 # complexity bucket and keeps the faster: ~3x faster than tiny-skia on heavy scenes.

@@ -193,8 +193,11 @@ impl Encoder {
     }
 
     /// Pixel rate (pixels/second) below which `Auto` keeps x264: probing and initializing
-    /// a hardware encoder costs ~0.3 s, more than x264 needs for small videos.
+    /// a hardware encoder costs ~0.4 s, more than x264 needs for small videos.
     const HW_MIN_PIXEL_RATE: f64 = 1920.0 * 1080.0 * 30.0;
+    /// The same with NVIDIA's encoder library installed: NVENC then opens while it is
+    /// probed (see [`FfmpegWriter::with_options`]), so it already pays off at 720p30.
+    const NVENC_MIN_PIXEL_RATE: f64 = 1280.0 * 720.0 * 30.0;
 
     /// Resolve `Auto` (the hardware probe is cached per process, per ffmpeg executable).
     pub fn resolve(self, ffmpeg: &Path, pixel_rate: f64) -> Encoder {
@@ -219,7 +222,8 @@ impl Encoder {
         if self != Encoder::Auto {
             return Some(self);
         }
-        if pixel_rate < Self::HW_MIN_PIXEL_RATE {
+        let min = if nvenc_installed() { Self::NVENC_MIN_PIXEL_RATE } else { Self::HW_MIN_PIXEL_RATE };
+        if pixel_rate < min {
             return Some(Encoder::X264);
         }
         Self::probed().lock().unwrap_or_else(|e| e.into_inner()).get(ffmpeg).copied()
