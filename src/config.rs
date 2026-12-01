@@ -128,6 +128,25 @@ pub type Deadline = Arc<std::sync::Mutex<Option<std::time::Instant>>>;
 /// Largest frame side accepted (16K); bigger frames would exhaust memory long before encoding.
 pub const MAX_FRAME_SIDE: u32 = 16384;
 
+/// Per-user cache directory for manim-rs: `MANIM_RS_CACHE` if set, else the platform cache
+/// folder (`%LOCALAPPDATA%`, `~/Library/Caches`, `$XDG_CACHE_HOME` or `~/.cache`) + `manim-rs`.
+pub fn cache_dir() -> PathBuf {
+    use std::env;
+    if let Some(p) = env::var_os("MANIM_RS_CACHE") {
+        return PathBuf::from(p);
+    }
+    let base = if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        env::var_os("HOME").map(|h| PathBuf::from(h).join("Library").join("Caches"))
+    } else {
+        env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    };
+    base.unwrap_or_else(env::temp_dir).join("manim-rs")
+}
+
 impl Config {
     /// Check values a host may have set directly (the CLI parser calls this too).
     pub fn validate(&self) -> Result<()> {
