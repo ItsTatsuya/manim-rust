@@ -329,7 +329,7 @@ pub fn create(kind: RendererKind, width: u32, height: u32, events: Events) -> Re
 #[cfg(feature = "gpu")]
 enum GpuSlot {
     Unopened,
-    Open(gpu::GpuRenderer),
+    Open(Box<gpu::GpuRenderer>),
     Unavailable,
 }
 
@@ -391,7 +391,7 @@ impl AutoRenderer {
                 if let Some(pool) = &self.pool {
                     g.use_pool(pool.clone());
                 }
-                self.gpu = GpuSlot::Open(g);
+                self.gpu = GpuSlot::Open(Box::new(g));
             }
             Err(e) => {
                 self.gpu = GpuSlot::Unavailable;
