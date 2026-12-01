@@ -66,6 +66,8 @@ pub fn set_ffmpeg_path(path: impl Into<PathBuf>) {
 
 /// Find an ffmpeg executable: `MANIM_FFMPEG`, then PATH, then (on Windows) winget's
 /// package folder, where installs land without being on PATH until a new shell starts.
+/// A `MANIM_FFMPEG` file or an `ffmpeg` on PATH is taken without running it (that costs
+/// ~40 ms per process); anything else must run `ffmpeg -version`.
 /// A hit is cached; a miss is not, so installing ffmpeg works without a restart.
 pub fn find_ffmpeg() -> Option<PathBuf> {
     let mut cached = FFMPEG.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,18 +76,27 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     }
     let found = (|| {
         if let Some(p) = std::env::var_os("MANIM_FFMPEG").map(PathBuf::from) {
-            if runs(&p) {
+            if p.is_file() || runs(&p) {
                 return Some(p);
             }
             eprintln!("manim: MANIM_FFMPEG={} does not run; searching elsewhere", p.display());
         }
-        if runs(Path::new("ffmpeg")) {
+        if on_path("ffmpeg") || runs(Path::new("ffmpeg")) {
             return Some(PathBuf::from("ffmpeg"));
         }
         winget_ffmpeg()
     })();
     cached.clone_from(&found);
     found
+}
+
+/// Whether `Command::new(name)` would find a file to start: next to this executable or on
+/// PATH (with `.exe` on Windows, the only extension it adds).
+fn on_path(name: &str) -> bool {
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    here.into_iter().chain(std::env::split_paths(&path)).any(|dir| dir.join(&file).is_file())
 }
 
 fn winget_ffmpeg() -> Option<PathBuf> {
