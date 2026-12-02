@@ -315,33 +315,45 @@ pub fn create(kind: RendererKind, width: u32, height: u32, events: Events) -> Re
         // Below 1080p the CPU rasterizes in well under a millisecond per frame, so the
         // ~0.3 s GPU initialization can't pay for itself.
         RendererKind::Auto if (width as u64 * height as u64) < 1920 * 1080 => Ok(Box::new(cpu::CpuRenderer::new())),
+        #[cfg(feature = "gpu")]
+        RendererKind::Auto => Ok(Box::new(AutoRenderer::new(width, height, events))),
+        #[cfg(not(feature = "gpu"))]
         RendererKind::Auto => {
-            #[cfg(feature = "gpu")]
-            match gpu::GpuRenderer::new(width, height, true) {
-                Ok(g) => return Ok(Box::new(AutoRenderer::new(g, events))),
-                Err(e) => {
-                    let message = format!("GPU unavailable ({e:#}); using CPU renderer");
-                    events.emit("warning", serde_json::json!({ "message": message }), || {
-                        Some(format!("manim: {message}"))
-                    });
-                }
-            }
-            let _ = (width, height, events);
+            let _ = events;
             Ok(Box::new(cpu::CpuRenderer::new()))
         }
     }
 }
 
-/// Times both backends on live batches, then commits to the faster.
+/// The GPU side of [`AutoRenderer`]: opened only when the CPU looks slow enough to lose.
+#[cfg(feature = "gpu")]
+enum GpuSlot {
+    Unopened,
+    Open(Box<gpu::GpuRenderer>),
+    Unavailable,
+}
+
+/// Renders on the CPU, and opens the GPU only when the CPU's first timed batch is slower
+/// than the GPU has ever been on this machine. Then it times both on live batches and
+/// commits to the faster.
+///
+/// Opening a GPU costs ~0.3 s, and on many-core CPUs it rarely wins at 1080p: a frame's
+/// readback alone takes longer than the CPU needs to draw a light 2D scene. The GPU's best
+/// time per megapixel is kept in `gpu-floor.json` under [`cache_dir`](crate::config::cache_dir)
+/// so later runs can skip it outright.
 #[cfg(feature = "gpu")]
 pub struct AutoRenderer {
     cpu: cpu::CpuRenderer,
-    gpu: gpu::GpuRenderer,
+    gpu: GpuSlot,
+    width: u32,
+    height: u32,
     /// Best seconds-per-frame observed for (cpu, gpu).
     best: [f64; 2],
     trials: [u32; 2],
     choice: Option<usize>,
     events: Events,
+    /// The pipeline's frame pool, handed to the GPU when it opens.
+    pool: Option<FramePool>,
 }
 
 #[cfg(feature = "gpu")]
@@ -350,54 +362,110 @@ impl AutoRenderer {
     const MIN_FRAMES: usize = 8;
     const TRIALS: u32 = 2;
 
-    /// Wrap `gpu` and a CPU renderer, timing both to settle on the faster. Calibration progress is reported through `events`.
-    pub fn new(gpu: gpu::GpuRenderer, events: Events) -> Self {
+    /// A CPU renderer that may open a GPU for `width`×`height` frames. Calibration progress is reported through `events`.
+    pub fn new(width: u32, height: u32, events: Events) -> Self {
         AutoRenderer {
             cpu: cpu::CpuRenderer::new(),
-            gpu,
+            gpu: GpuSlot::Unopened,
+            width,
+            height,
             best: [f64::INFINITY; 2],
             trials: [0; 2],
             choice: None,
             events,
+            pool: None,
+        }
+    }
+
+    fn megapixels(&self) -> f64 {
+        self.width as f64 * self.height as f64 / 1e6
+    }
+
+    fn warn(&self, message: String) {
+        self.events.emit("warning", serde_json::json!({ "message": message }), || Some(format!("manim: {message}")));
+    }
+
+    /// Open the GPU now; on failure the CPU is chosen for good.
+    fn open_gpu(&mut self) {
+        match gpu::GpuRenderer::new(self.width, self.height, true) {
+            Ok(mut g) => {
+                if let Some(pool) = &self.pool {
+                    g.use_pool(pool.clone());
+                }
+                self.gpu = GpuSlot::Open(Box::new(g));
+            }
+            Err(e) => {
+                self.gpu = GpuSlot::Unavailable;
+                self.choice = Some(0);
+                self.warn(format!("GPU unavailable ({e:#}); using CPU renderer"));
+            }
         }
     }
 
     fn run(&mut self, which: usize, frames: &[&DisplayList]) -> Result<Vec<Vec<u8>>> {
+        let GpuSlot::Open(gpu) = &mut self.gpu else { return self.cpu.render_batch(frames) };
         if which == 0 {
             return self.cpu.render_batch(frames);
         }
-        match self.gpu.render_batch(frames) {
+        match gpu.render_batch(frames) {
             Ok(out) => Ok(out),
             Err(e) => {
                 // A failing GPU (driver error, device lost, out of memory) must not end the
                 // render: switch to the CPU for good and redo this batch there.
+                self.gpu = GpuSlot::Unavailable;
                 self.choice = Some(0);
-                let message = format!("GPU failed ({e:#}); continuing on the CPU renderer");
-                self.events
-                    .emit("warning", serde_json::json!({ "message": message }), || Some(format!("manim: {message}")));
+                self.warn(format!("GPU failed ({e:#}); continuing on the CPU renderer"));
                 self.cpu.render_batch(frames)
             }
         }
+    }
+
+    /// Commit to `choice` (0 CPU, 1 GPU) and report it. `gpu_ms` is absent when the GPU was never opened.
+    fn settle(&mut self, choice: usize, gpu_ms: Option<f64>) {
+        self.choice = Some(choice);
+        let cpu_ms = self.best[0] * 1e3;
+        let (kind, name) = match (choice, &self.gpu) {
+            (1, GpuSlot::Open(g)) => ("gpu", g.name()),
+            _ => ("cpu", self.cpu.name()),
+        };
+        let mut event = serde_json::json!({ "renderer": name, "kind": kind, "cpu_ms_per_frame": cpu_ms });
+        if let Some(g) = gpu_ms {
+            event["gpu_ms_per_frame"] = g.into();
+        }
+        let upper = kind.to_ascii_uppercase();
+        self.events.emit("renderer", event, || {
+            Some(match gpu_ms {
+                Some(g) => format!("manim: auto renderer measured CPU {cpu_ms:.2} ms/frame, GPU {g:.2} ms/frame → using {upper}"),
+                None => format!(
+                    "manim: auto renderer measured CPU {cpu_ms:.2} ms/frame, faster than this GPU has been → using {upper}"
+                ),
+            })
+        });
     }
 }
 
 #[cfg(feature = "gpu")]
 impl Renderer for AutoRenderer {
     fn name(&self) -> String {
-        match self.choice {
-            Some(0) => format!("auto → {}", self.cpu.name()),
-            Some(_) => format!("auto → {}", self.gpu.name()),
-            None => format!("auto, calibrating: {} vs {}", self.cpu.name(), self.gpu.name()),
+        match (self.choice, &self.gpu) {
+            (Some(1), GpuSlot::Open(g)) => format!("auto → {}", g.name()),
+            (Some(_), _) => format!("auto → {}", self.cpu.name()),
+            (None, GpuSlot::Open(g)) => format!("auto, calibrating: {} vs {}", self.cpu.name(), g.name()),
+            (None, _) => format!("auto, calibrating: {} vs GPU", self.cpu.name()),
         }
     }
 
     fn batch_size(&self) -> usize {
-        self.gpu.batch_size().max(self.cpu.batch_size())
+        // Read once when the pipeline is planned, before the GPU opens: size for both.
+        gpu::BATCH.max(self.cpu.batch_size())
     }
 
     fn use_pool(&mut self, pool: FramePool) {
+        if let GpuSlot::Open(g) = &mut self.gpu {
+            g.use_pool(pool.clone());
+        }
         self.cpu.use_pool(pool.clone());
-        self.gpu.use_pool(pool);
+        self.pool = Some(pool);
     }
 
     fn render_batch_with(&mut self, frames: &[&DisplayList], finish: &FrameFinisher) -> Result<Vec<Frame>> {
@@ -418,8 +486,26 @@ impl Renderer for AutoRenderer {
         if frames.len() < Self::MIN_FRAMES {
             return self.cpu.render_batch(frames);
         }
-        // Alternate GPU, CPU, GPU, CPU... (GPU first so its warm-up lands in trial 1).
-        let which = if self.trials[1] <= self.trials[0] { 1 } else { 0 };
+        let which = match self.gpu {
+            // The first timed batch runs on the CPU.
+            GpuSlot::Unopened if self.trials[0] == 0 => 0,
+            // If it beat the GPU's best time on this machine, the GPU is never opened.
+            GpuSlot::Unopened => {
+                let floor = GpuFloor::load(&GpuFloor::path()).map(|f| f * self.megapixels());
+                if floor.is_some_and(|f| self.best[0] <= f) {
+                    self.settle(0, None);
+                    return self.cpu.render_batch(frames);
+                }
+                self.open_gpu();
+                if self.choice.is_some() {
+                    return self.cpu.render_batch(frames);
+                }
+                1
+            }
+            // Alternate GPU, CPU, GPU, CPU...
+            _ if self.trials[1] <= self.trials[0] => 1,
+            _ => 0,
+        };
         let t = std::time::Instant::now();
         let out = self.run(which, frames)?;
         if self.choice.is_some() {
@@ -429,23 +515,47 @@ impl Renderer for AutoRenderer {
         self.best[which] = self.best[which].min(per_frame);
         self.trials[which] += 1;
         if self.trials.iter().all(|&n| n >= Self::TRIALS) {
+            GpuFloor::record(&GpuFloor::path(), self.best[1] / self.megapixels());
             let c = if self.best[1] < self.best[0] { 1 } else { 0 };
-            self.choice = Some(c);
-            let (cpu_ms, gpu_ms) = (self.best[0] * 1e3, self.best[1] * 1e3);
-            let kind = if c == 1 { "gpu" } else { "cpu" };
-            let name = if c == 1 { self.gpu.name() } else { self.cpu.name() };
-            self.events.emit(
-                "renderer",
-                serde_json::json!({ "renderer": name, "kind": kind, "cpu_ms_per_frame": cpu_ms, "gpu_ms_per_frame": gpu_ms }),
-                || {
-                    Some(format!(
-                        "manim: auto renderer measured CPU {cpu_ms:.2} ms/frame, GPU {gpu_ms:.2} ms/frame → using {}",
-                        kind.to_ascii_uppercase()
-                    ))
-                },
-            );
+            self.settle(c, Some(self.best[1] * 1e3));
         }
         Ok(out)
+    }
+}
+
+/// The fastest the GPU has rendered a frame on this machine, in seconds per megapixel, kept
+/// across runs in the cache directory. Losing it only costs one GPU calibration.
+#[cfg(feature = "gpu")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GpuFloor {
+    seconds_per_megapixel: f64,
+}
+
+#[cfg(feature = "gpu")]
+impl GpuFloor {
+    fn path() -> std::path::PathBuf {
+        crate::config::cache_dir().join("gpu-floor.json")
+    }
+
+    fn load(path: &std::path::Path) -> Option<f64> {
+        let f: GpuFloor = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        (f.seconds_per_megapixel.is_finite() && f.seconds_per_megapixel > 0.0).then_some(f.seconds_per_megapixel)
+    }
+
+    /// Keep the smaller of the stored and the measured time (best effort).
+    fn record(path: &std::path::Path, seconds_per_megapixel: f64) {
+        if !(seconds_per_megapixel.is_finite() && seconds_per_megapixel > 0.0)
+            || Self::load(path).is_some_and(|f| f <= seconds_per_megapixel)
+        {
+            return;
+        }
+        let Ok(json) = serde_json::to_vec(&GpuFloor { seconds_per_megapixel }) else { return };
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(path));
+        // Write then rename so a concurrent reader never sees half a file.
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -464,6 +574,30 @@ pub fn gpu_report() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_floor_keeps_the_fastest_time_and_ignores_garbage() {
+        let dir = std::env::temp_dir().join(format!("manim-gpu-floor-{}", std::process::id()));
+        let path = dir.join("nested").join("gpu-floor.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(GpuFloor::load(&path), None);
+        GpuFloor::record(&path, 0.002);
+        assert_eq!(GpuFloor::load(&path), Some(0.002));
+        GpuFloor::record(&path, 0.003); // slower: kept the old one
+        assert_eq!(GpuFloor::load(&path), Some(0.002));
+        GpuFloor::record(&path, 0.001);
+        assert_eq!(GpuFloor::load(&path), Some(0.001));
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            GpuFloor::record(&path, bad);
+        }
+        assert_eq!(GpuFloor::load(&path), Some(0.001));
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(GpuFloor::load(&path), None);
+        std::fs::write(&path, br#"{"seconds_per_megapixel":-3}"#).unwrap();
+        assert_eq!(GpuFloor::load(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pool_reuses_buffers_by_size() {

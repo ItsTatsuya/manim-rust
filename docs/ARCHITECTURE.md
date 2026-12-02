@@ -96,9 +96,11 @@ With `-s` only the final display list is kept and rasterized.
 ## Output (`src/output.rs`)
 
 - `find_ffmpeg`: `MANIM_FFMPEG` → `PATH` → winget's package folder (Windows).
-- `Encoder::resolve`: below 1080p30 always x264. Otherwise the first of NVENC, QSV and
-  AMF that passes a real one-frame test encode (ffmpeg builds list encoders whose hardware
-  isn't present).
+- `Encoder::resolve`: below 1080p30 always x264 (720p30 when NVIDIA's encoder library is
+  installed). Otherwise the first of NVENC, QSV and AMF that passes a real one-frame test
+  encode (ffmpeg builds list encoders whose hardware isn't present). With the NVIDIA library
+  installed, `FfmpegWriter` starts ffmpeg on NVENC while that test runs and restarts it on
+  the probed encoder if they differ, replaying the first frame.
 - Writers delete their file if no frames were written, so a still-only scene leaves just
   its PNG.
 

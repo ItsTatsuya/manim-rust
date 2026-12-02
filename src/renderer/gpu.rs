@@ -22,7 +22,7 @@ const TOLERANCE: f32 = 0.15;
 /// Most frames per GPU submission (fewer when frames are big, see [`chunk_for`]).
 const MAX_CHUNK: usize = 16;
 /// Frames handed over per `render_batch` call (several pipelined chunks).
-const BATCH: usize = 48;
+pub(crate) const BATCH: usize = 48;
 /// Memory for readback buffers (two chunks of padded frames are alive at once).
 const READBACK_BUDGET: u64 = 256 << 20;
 

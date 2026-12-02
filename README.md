@@ -184,9 +184,9 @@ Every scene binary accepts Manim-style flags:
 |---|---|
 | `-ql` `-qm` `-qh` `-qp` `-qk` | 480p15 · 720p30 · 1080p60 (default) · 1440p60 · 2160p60 |
 | `-s` | Render only the last frame, as a PNG (no intermediate frames are rasterized) |
-| `--renderer auto\|cpu\|gpu\|skia\|vello` | `auto` (default) benchmarks CPU and GPU on live frames at ≥1080p and keeps the faster. `cpu` times tiny-skia against vello per complexity bucket; `skia`/`vello` force one |
+| `--renderer auto\|cpu\|gpu\|skia\|vello` | `auto` (default) at ≥1080p times the CPU on live frames, opens the GPU only if the CPU is slower than the GPU has been on this machine, then keeps the faster. `cpu` times tiny-skia against vello per complexity bucket; `skia`/`vello` force one |
 | `--format auto\|mp4\|gif\|png\|none` | `auto` = MP4 if ffmpeg is found, else GIF. `none` renders and discards frames |
-| `--encoder auto\|x264\|nvenc\|qsv\|amf` | `auto` = first working hardware encoder at ≥1080p30, else x264 |
+| `--encoder auto\|x264\|nvenc\|qsv\|amf` | `auto` = first working hardware encoder at ≥1080p30 (≥720p30 when NVIDIA's encoder library is installed), else x264 |
 | `--x264-preset NAME`, `--crf N` | x264 speed/size preset (`ultrafast`…`veryslow`, default `fast`) and quality (0–51, default 18); `Config::x264` in code |
 | `-o PATH` | Write `PATH/<Scene>.mp4` (or exactly `PATH` if it has an extension) instead of `media/` |
 | `--fps N`, `-r WxH`, `--media_dir DIR`, `--ffmpeg PATH` | Overrides |

@@ -62,7 +62,7 @@ fn run(mut args: Vec<String>) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Some("clean") => {
-            let dir = cache_dir();
+            let dir = manim::config::cache_dir();
             if dir.exists() {
                 fs::remove_dir_all(&dir).map_err(|e| format!("could not delete {}: {e}", dir.display()))?;
             }
@@ -70,7 +70,7 @@ fn run(mut args: Vec<String>) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Some("cache") => {
-            println!("{}", cache_dir().display());
+            println!("{}", manim::config::cache_dir().display());
             Ok(ExitCode::SUCCESS)
         }
         Some("new") => {
@@ -147,7 +147,7 @@ fn render(args: Vec<String>) -> Result<ExitCode, String> {
     let script_dir = script.parent().ok_or("script has no parent directory")?.to_path_buf();
     let engine = engine_source()?;
 
-    let cache = cache_dir();
+    let cache = manim::config::cache_dir();
     let id = format!("{:016x}", fnv1a(script.to_string_lossy().as_bytes()));
     let project = cache.join("scenes").join(&id);
     let target = cache.join("target");
@@ -353,22 +353,6 @@ fn engine_source() -> Result<Engine, String> {
     }
     // Installed with `cargo install --git` (or the build tree was deleted): use the repository.
     Ok(Engine::Git(env!("CARGO_PKG_REPOSITORY")))
-}
-
-fn cache_dir() -> PathBuf {
-    if let Some(p) = env::var_os("MANIM_RS_CACHE") {
-        return PathBuf::from(p);
-    }
-    let base = if cfg!(windows) {
-        env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        env::var_os("HOME").map(|h| PathBuf::from(h).join("Library").join("Caches"))
-    } else {
-        env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-    };
-    base.unwrap_or_else(env::temp_dir).join("manim-rs")
 }
 
 /// Canonical path without Windows' `\\?\` prefix (cargo and TOML don't need it).

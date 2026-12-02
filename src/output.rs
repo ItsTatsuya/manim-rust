@@ -66,6 +66,8 @@ pub fn set_ffmpeg_path(path: impl Into<PathBuf>) {
 
 /// Find an ffmpeg executable: `MANIM_FFMPEG`, then PATH, then (on Windows) winget's
 /// package folder, where installs land without being on PATH until a new shell starts.
+/// A `MANIM_FFMPEG` file or an `ffmpeg` on PATH is taken without running it (that costs
+/// ~40 ms per process); anything else must run `ffmpeg -version`.
 /// A hit is cached; a miss is not, so installing ffmpeg works without a restart.
 pub fn find_ffmpeg() -> Option<PathBuf> {
     let mut cached = FFMPEG.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,18 +76,27 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     }
     let found = (|| {
         if let Some(p) = std::env::var_os("MANIM_FFMPEG").map(PathBuf::from) {
-            if runs(&p) {
+            if p.is_file() || runs(&p) {
                 return Some(p);
             }
             eprintln!("manim: MANIM_FFMPEG={} does not run; searching elsewhere", p.display());
         }
-        if runs(Path::new("ffmpeg")) {
+        if on_path("ffmpeg") || runs(Path::new("ffmpeg")) {
             return Some(PathBuf::from("ffmpeg"));
         }
         winget_ffmpeg()
     })();
     cached.clone_from(&found);
     found
+}
+
+/// Whether `Command::new(name)` would find a file to start: next to this executable or on
+/// PATH (with `.exe` on Windows, the only extension it adds).
+fn on_path(name: &str) -> bool {
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    here.into_iter().chain(std::env::split_paths(&path)).any(|dir| dir.join(&file).is_file())
 }
 
 fn winget_ffmpeg() -> Option<PathBuf> {
@@ -193,8 +204,11 @@ impl Encoder {
     }
 
     /// Pixel rate (pixels/second) below which `Auto` keeps x264: probing and initializing
-    /// a hardware encoder costs ~0.3 s, more than x264 needs for small videos.
+    /// a hardware encoder costs ~0.4 s, more than x264 needs for small videos.
     const HW_MIN_PIXEL_RATE: f64 = 1920.0 * 1080.0 * 30.0;
+    /// The same with NVIDIA's encoder library installed: NVENC then opens while it is
+    /// probed (see [`FfmpegWriter::with_options`]), so it already pays off at 720p30.
+    const NVENC_MIN_PIXEL_RATE: f64 = 1280.0 * 720.0 * 30.0;
 
     /// Resolve `Auto` (the hardware probe is cached per process, per ffmpeg executable).
     pub fn resolve(self, ffmpeg: &Path, pixel_rate: f64) -> Encoder {
@@ -202,26 +216,36 @@ impl Encoder {
     }
 
     fn resolve_with(self, ffmpeg: &Path, pixel_rate: f64, works: impl Fn(Encoder, &Path) -> bool) -> Encoder {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-        if self != Encoder::Auto {
-            return self;
-        }
-        if pixel_rate < Self::HW_MIN_PIXEL_RATE {
-            return Encoder::X264;
-        }
-        // Another ffmpeg build can support other encoders, so the answer is per executable.
-        static CHOSEN: OnceLock<Mutex<HashMap<PathBuf, Encoder>>> = OnceLock::new();
-        let cache = CHOSEN.get_or_init(Default::default);
-        if let Some(e) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(ffmpeg) {
-            return *e;
+        if let Some(e) = self.known(ffmpeg, pixel_rate) {
+            return e;
         }
         let chosen = [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf]
             .into_iter()
             .find(|e| works(*e, ffmpeg))
             .unwrap_or(Encoder::X264);
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(ffmpeg.to_path_buf(), chosen);
+        Self::probed().lock().unwrap_or_else(|e| e.into_inner()).insert(ffmpeg.to_path_buf(), chosen);
         chosen
+    }
+
+    /// What [`Encoder::resolve`] returns without running the hardware probe; `None` when it
+    /// would have to.
+    fn known(self, ffmpeg: &Path, pixel_rate: f64) -> Option<Encoder> {
+        if self != Encoder::Auto {
+            return Some(self);
+        }
+        let min = if nvenc_installed() { Self::NVENC_MIN_PIXEL_RATE } else { Self::HW_MIN_PIXEL_RATE };
+        if pixel_rate < min {
+            return Some(Encoder::X264);
+        }
+        Self::probed().lock().unwrap_or_else(|e| e.into_inner()).get(ffmpeg).copied()
+    }
+
+    /// Probe results so far. Another ffmpeg build can support other encoders, so the
+    /// answer is per executable.
+    fn probed() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, Encoder>> {
+        static PROBED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Encoder>>> =
+            std::sync::OnceLock::new();
+        PROBED.get_or_init(Default::default)
     }
 }
 
@@ -487,6 +511,24 @@ pub struct FfmpegWriter {
     /// Scratch for [`FrameWriter::write`] called with RGBA directly.
     scratch: Vec<u8>,
     frames: u64,
+    /// Set while `encoder` is a guess the hardware probe has not confirmed yet.
+    guess: Option<Guess>,
+}
+
+/// `Auto` at a hardware pixel rate, before the probe has answered: ffmpeg was started on
+/// the likeliest hardware encoder so its encoder opens while the probe runs (each takes
+/// ~0.2 s). Before the second frame the probe's answer is awaited; if it differs, ffmpeg
+/// is restarted on that encoder and the first frame is replayed, so the output is the same.
+struct Guess {
+    probe: std::thread::JoinHandle<Encoder>,
+    /// The first frame written and its repeat count.
+    first: Option<(Vec<u8>, u32)>,
+    exe: PathBuf,
+    x264: X264Options,
+    width: u32,
+    height: u32,
+    fps: f64,
+    matrix: YuvMatrix,
 }
 
 /// RGBA8 to YUV 4:2:0 for even frame sizes.
@@ -531,37 +573,24 @@ impl FfmpegWriter {
         if !matches!(encoder, Encoder::Auto | Encoder::X264) && !encoder.works(&exe) {
             bail!("encoder {} is not usable with this ffmpeg/GPU (try --encoder x264)", encoder.codec());
         }
-        let encoder = encoder.resolve(&exe, width as f64 * height as f64 * fps);
+        let pixel_rate = width as f64 * height as f64 * fps;
+        let (encoder, guess) = match encoder.known(&exe, pixel_rate) {
+            Some(e) => (e, None),
+            None if !nvenc_installed() => (Encoder::Auto.resolve(&exe, pixel_rate), None),
+            None => {
+                let probe_exe = exe.clone();
+                let probe = std::thread::Builder::new()
+                    .name("manim-encoder-probe".into())
+                    .spawn(move || Encoder::Auto.resolve(&probe_exe, pixel_rate))
+                    .context("cannot start the encoder probe thread")?;
+                (Encoder::Nvenc, Some(probe))
+            }
+        };
         let even = width.is_multiple_of(2) && height.is_multiple_of(2);
         // ffmpeg's own RGBA→YUV conversion (odd sizes) uses BT.601.
         let matrix = if even { YuvMatrix::for_height(height) } else { YuvMatrix::Bt601 };
         let partial = partial_path(path);
-        let mut cmd = tool_command(&exe);
-        cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", if even { "yuv420p" } else { "rgba" }])
-            .args(["-s", &format!("{width}x{height}"), "-r", &format!("{fps}"), "-i", "-"]);
-        if !even {
-            // H.264 4:2:0 needs even dimensions: pad by one black row/column.
-            cmd.args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
-        }
-        let mut child = cmd
-            .args(["-c:v", encoder.codec(), "-pix_fmt", "yuv420p"])
-            .args(encoder.quality_args(x264))
-            .args(matrix.ffmpeg_tags())
-            .args(["-movflags", "+faststart"])
-            .arg(ffmpeg_path_arg(&partial))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to start ffmpeg")?;
-        let stdin = child.stdin.take().map(|s| BufWriter::with_capacity(1 << 20, s));
-        let stderr = child.stderr.take().map(|mut e| {
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                let _ = std::io::Read::read_to_string(&mut e, &mut text);
-                text
-            })
-        });
+        let (child, stdin, stderr) = spawn_ffmpeg(&exe, encoder, x264, width, height, fps, matrix, &partial)?;
         Ok(FfmpegWriter {
             child,
             stdin,
@@ -573,8 +602,104 @@ impl FfmpegWriter {
             yuv: even.then(|| Arc::new(YuvPreparer::new(width as usize, height as usize, matrix))),
             scratch: Vec::new(),
             frames: 0,
+            guess: guess.map(|probe| Guess { probe, first: None, exe, x264: x264.clone(), width, height, fps, matrix }),
         })
     }
+
+    /// Wait for the hardware probe if `encoder` is still a guess. On a wrong guess, restart
+    /// ffmpeg on the probed encoder and replay the first frame.
+    fn settle_guess(&mut self) -> Result<()> {
+        let Some(g) = self.guess.take() else { return Ok(()) };
+        let chosen = g.probe.join().unwrap_or(Encoder::X264);
+        if chosen == self.encoder {
+            return Ok(());
+        }
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let (child, stdin, stderr) =
+            spawn_ffmpeg(&g.exe, chosen, &g.x264, g.width, g.height, g.fps, g.matrix, &self.partial)?;
+        (self.child, self.stdin, self.stderr, self.encoder) = (child, stdin, stderr, chosen);
+        match g.first {
+            Some((data, repeat)) => self.pipe(&data, repeat),
+            None => Ok(()),
+        }
+    }
+
+    /// Write `data` to ffmpeg `repeat` times.
+    fn pipe(&mut self, data: &[u8], repeat: u32) -> Result<()> {
+        let stdin = self.stdin.as_mut().context("ffmpeg stdin closed")?;
+        for _ in 0..repeat {
+            if let Err(e) = stdin.write_all(data) {
+                let why = self.ffmpeg_message();
+                return Err(anyhow::Error::new(e).context(format!("ffmpeg stopped accepting frames{why}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether NVIDIA's encoder library is installed, so guessing NVENC before the probe answers
+/// is almost always right (a wrong guess costs a restart, and the start event names the guess).
+fn nvenc_installed() -> bool {
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        root.join("System32").join("nvEncodeAPI64.dll").is_file()
+    } else if cfg!(target_os = "linux") {
+        Path::new("/dev/nvidiactl").exists()
+    } else {
+        false
+    }
+}
+
+type FfmpegProcess = (Child, Option<BufWriter<ChildStdin>>, Option<std::thread::JoinHandle<String>>);
+
+/// Start ffmpeg reading raw frames on stdin and encoding them to `partial`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_ffmpeg(
+    exe: &Path,
+    encoder: Encoder,
+    x264: &X264Options,
+    width: u32,
+    height: u32,
+    fps: f64,
+    matrix: YuvMatrix,
+    partial: &Path,
+) -> Result<FfmpegProcess> {
+    let even = width.is_multiple_of(2) && height.is_multiple_of(2);
+    let mut cmd = tool_command(exe);
+    cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", if even { "yuv420p" } else { "rgba" }]).args([
+        "-s",
+        &format!("{width}x{height}"),
+        "-r",
+        &format!("{fps}"),
+        "-i",
+        "-",
+    ]);
+    if !even {
+        // H.264 4:2:0 needs even dimensions: pad by one black row/column.
+        cmd.args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
+    }
+    let mut child = cmd
+        .args(["-c:v", encoder.codec(), "-pix_fmt", "yuv420p"])
+        .args(encoder.quality_args(x264))
+        .args(matrix.ffmpeg_tags())
+        .args(["-movflags", "+faststart"])
+        .arg(ffmpeg_path_arg(partial))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start ffmpeg")?;
+    let stdin = child.stdin.take().map(|s| BufWriter::with_capacity(1 << 20, s));
+    let stderr = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut e, &mut text);
+            text
+        })
+    });
+    Ok((child, stdin, stderr))
 }
 
 impl FrameWriter for FfmpegWriter {
@@ -595,12 +720,24 @@ impl FrameWriter for FfmpegWriter {
     }
 
     fn write_prepared(&mut self, data: &[u8], repeat: u32) -> Result<()> {
-        let stdin = self.stdin.as_mut().context("ffmpeg stdin closed")?;
-        for _ in 0..repeat {
-            if let Err(e) = stdin.write_all(data) {
-                let why = self.ffmpeg_message();
-                return Err(anyhow::Error::new(e).context(format!("ffmpeg stopped accepting frames{why}")));
+        match &mut self.guess {
+            // The first frame goes to the guessed encoder (so it opens now) and is kept. A
+            // wrong guess may already have stopped ffmpeg: settling replays the frame.
+            Some(g) if g.first.is_none() => {
+                g.first = Some((data.to_vec(), repeat));
+                if let Err(e) = self.pipe(data, repeat) {
+                    let guessed = self.encoder;
+                    self.settle_guess()?;
+                    if self.encoder == guessed {
+                        return Err(e); // the guess was right: ffmpeg failed for another reason
+                    }
+                }
             }
+            Some(_) => {
+                self.settle_guess()?;
+                self.pipe(data, repeat)?;
+            }
+            None => self.pipe(data, repeat)?,
         }
         self.frames += repeat as u64;
         Ok(())
@@ -611,6 +748,7 @@ impl FrameWriter for FfmpegWriter {
             // Nothing to encode: Drop stops ffmpeg and removes the partial file.
             return Ok(());
         }
+        self.settle_guess()?;
         if let Some(mut s) = self.stdin.take() {
             s.flush()?;
         }
@@ -894,6 +1032,58 @@ mod tests {
         assert_eq!(probes.get(), n, "second call for the same ffmpeg uses the cache");
         // A different ffmpeg is probed on its own.
         assert_eq!(Encoder::Auto.resolve_with(b, rate, |_, _| false), Encoder::X264);
+    }
+
+    /// The first frame's red channel and the number of frames in an MP4, decoded by ffmpeg.
+    fn decode_first_red_and_count(ffmpeg: &Path, file: &Path) -> (u8, usize) {
+        let out = tool_command(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(file)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .unwrap();
+        let frame = 64 * 48 * 3;
+        assert_eq!(out.stdout.len() % frame, 0);
+        (out.stdout[(24 * 64 + 32) * 3], out.stdout.len() / frame)
+    }
+
+    #[test]
+    fn a_wrong_encoder_guess_restarts_ffmpeg_and_keeps_every_frame() {
+        let Some(ff) = find_ffmpeg() else {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("manim-guess-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("guess.mp4");
+        let (w, h) = (64u32, 48u32);
+        let mut wr = FfmpegWriter::new(&path, Encoder::X264, w, h, 10.0).unwrap();
+        // Pretend the writer guessed NVENC and the probe then answered x264.
+        let matrix = YuvMatrix::for_height(h);
+        wr.encoder = Encoder::Nvenc;
+        wr.guess = Some(Guess {
+            probe: std::thread::spawn(|| Encoder::X264),
+            first: None,
+            exe: ff.clone(),
+            x264: X264Options::default(),
+            width: w,
+            height: h,
+            fps: 10.0,
+            matrix,
+        });
+        let solid = |r: u8| [r, 0, 0, 255].repeat((w * h) as usize);
+        wr.write(&solid(250), 3).unwrap(); // the first frame, held for replay
+        assert!(wr.guess.is_some(), "the probe is only awaited before the second frame");
+        for _ in 0..4 {
+            wr.write(&solid(10), 1).unwrap();
+        }
+        assert!(wr.guess.is_none());
+        assert_eq!(wr.encoder, Encoder::X264, "restarted on the probed encoder");
+        Box::new(wr).finish().unwrap();
+        let (red, frames) = decode_first_red_and_count(&ff, &path);
+        assert_eq!(frames, 7);
+        assert!(red > 200, "the first frame was replayed (red {red})");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
