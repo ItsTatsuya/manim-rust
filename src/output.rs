@@ -602,16 +602,7 @@ impl FfmpegWriter {
             yuv: even.then(|| Arc::new(YuvPreparer::new(width as usize, height as usize, matrix))),
             scratch: Vec::new(),
             frames: 0,
-            guess: guess.map(|probe| Guess {
-                probe,
-                first: None,
-                exe,
-                x264: x264.clone(),
-                width,
-                height,
-                fps,
-                matrix,
-            }),
+            guess: guess.map(|probe| Guess { probe, first: None, exe, x264: x264.clone(), width, height, fps, matrix }),
         })
     }
 
@@ -677,8 +668,14 @@ fn spawn_ffmpeg(
 ) -> Result<FfmpegProcess> {
     let even = width.is_multiple_of(2) && height.is_multiple_of(2);
     let mut cmd = tool_command(exe);
-    cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", if even { "yuv420p" } else { "rgba" }])
-        .args(["-s", &format!("{width}x{height}"), "-r", &format!("{fps}"), "-i", "-"]);
+    cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", if even { "yuv420p" } else { "rgba" }]).args([
+        "-s",
+        &format!("{width}x{height}"),
+        "-r",
+        &format!("{fps}"),
+        "-i",
+        "-",
+    ]);
     if !even {
         // H.264 4:2:0 needs even dimensions: pad by one black row/column.
         cmd.args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);

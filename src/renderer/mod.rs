@@ -339,7 +339,8 @@ enum GpuSlot {
 ///
 /// Opening a GPU costs ~0.3 s, and on many-core CPUs it rarely wins at 1080p: a frame's
 /// readback alone takes longer than the CPU needs to draw a light 2D scene. The GPU's best
-/// time per megapixel is kept in [`GpuFloor`] so later runs can skip it outright.
+/// time per megapixel is kept in `gpu-floor.json` under [`cache_dir`](crate::config::cache_dir)
+/// so later runs can skip it outright.
 #[cfg(feature = "gpu")]
 pub struct AutoRenderer {
     cpu: cpu::CpuRenderer,
